@@ -1,225 +1,193 @@
 # frozen_string_literal: true
 
 require "fileutils"
+require_relative "injections"
 
 class Oriente
-  def self.run(verbose: false)
+  include Injections
+
+  def initialize(verbose = false)
+    @verbose = verbose
+  end
+
+  def run
+    # In the future, we could also scaffold a Rails app for them if they wish.
     unless Dir.exist? "app"
-      puts <<~END
+      abort <<~END
       Oriente must be ran in a Rails project.
 
       To scaffold a Rails app, run:
       rails new <app_name>
       END
-      exit
     end
 
     create_controllers
-    puts "~> Scaffolded UsersController and SessionsController" if verbose
     create_models
-    puts "~> Scaffolded User model" if verbose
     create_views
-    puts "~> Scaffolded login and signup views" if verbose
     add_routes
-    puts "~> Scaffolded routes" if verbose
-    # run rails db:migrate
+
+    `rails db:migrate`
+
+    # I know the file name can be named 'gemfile' too, but Rails specifically uses 'Gemfile', so this is of no concern.
+    unless File.exist? "Gemfile"
+      content = File.read "Gemfile"
+      content.gsub! '# gem "bcrypt", "~> 3.1.7"', 'gem "bcrypt", "~> 3.1.7"'
+      File.write "Gemfile", content
+    end
+
+    `bundle install --quiet`
+
+    add_current_user_helper
   end
 
-  def self.create_landing(verbose)
-    controller_path = File.join("app", "controllers", "pages_controller.rb")
+  def add_current_user_helper
+    path = File.join "app", "controllers", "application_controller.rb"
 
-    controller_contents = <<~END
-      class PagesController < ApplicationController
-        def landing
-        end
-      end 
-    END
+    return unless File.exist? path
+
+    contents = File.read path
+
+    return if contents.include? "current_user"
+
+    injection = current_user_helper
+    contents.gsub! "class ApplicationController < ActionController::Base", "class ApplicationController < ActionController::Base\n#{injection}"
+
+    File.write path, contents
+
+    puts "\n"
+    log "~> Added current_user helper method to ApplicationController"
+  end
+
+  def create_landing
+    controller_path = File.join "app", "controllers", "pages_controller.rb"
+
+    controller_contents = landing_controller_contents
 
     File.write controller_path, controller_contents
-    puts "~> Created PagesController" if verbose
+    log "Created PagesController"
 
-    view_path = File.join("app", "views", "pages", "landing.html.erb")
+    view_path = File.join "app", "views", "pages"
 
-    view_contents = <<~END
-    <h1>Your site</h1>
-    
-    <%= link_to "Sign up", "/users/new" %>
-    <%= link_to "Log in", "/sessions/new" %>
-    END
+    view_contents = landing_view_contents
 
-    File.write view_path, view_contents
+    # TODO: add duplicate checks here
 
-    puts "~> Created landing page" if verbose
+    # This check may be redundant
+    FileUtils.mkdir_p view_path unless Dir.exist? view_path
+
+    view_file = File.join view_path, "landing.html.erb"
+
+    File.write view_file, view_contents unless File.exist? view_file
+
+    log "Created landing page"
 
     routes_path = File.join("config", "routes.rb")
 
-    routes_contents = File.read routes_path
+    unless File.exist? routes_path
+      routes_contents = File.read routes_path
 
-    routes_contents.gsub!("Rails.application.routes.draw do", "Rails.application.routes.draw do\n  root to: 'pages#landing'\n")
+      routes_contents.gsub!("Rails.application.routes.draw do", "Rails.application.routes.draw do\n  root to: 'pages#landing'\n")
 
-    File.write routes_path, routes_contents
+      File.write routes_path, routes_contents
 
-    puts "~> added root route"
+      log "added root route"
+    end
   end
 
   private
 
-  def self.create_controllers verbose: false
-    user_contents = <<~END
-      class UsersController < ApplicationController
-        def new
-          @user = User.new
-        end
-
-        def create
-          @user = User.new user_params
-
-          if @user.save
-            @project = Project.create(user_id: @user.id)
-            session[:user_id] = @user.id
-            # add your redirect here!
-          else
-            render :new, status: :unprocessable_entity
-          end
-        end
-    
-        private
-
-        def user_params
-          # add any special params here!
-          params.require(:user).permit(:name, :email, :password)
-        end
-      end
-    END
+  def create_controllers
+    user_contents = Injections.user_contents
     if File.exist? File.join("app", "controllers", "users_controller.rb")
-      puts "UsersController already exists — skipping" if verbose
+      log "UsersController already exists — skipping"
     else
       File.write(File.join("app", "controllers", "users_controller.rb"), user_contents)
     end
 
-    session_contents = <<~END
-      class SessionsController < ApplicationController
-        def new
-        end
-
-        def create
-        end
-
-        def destroy
-        end
-      end
-    END
+    session_contents = session_controller_contents
 
     if File.exist? File.join("app", "controllers", "sessions_controller.rb")
-      puts "SessionsController already exists — skipping" if verbose
+      log "SessionsController already exists — skipping"
     else
       File.write(File.join("app", "controllers", "sessions_controller.rb"), session_contents)
+      log "~> Scaffolded UsersController and SessionsController"
     end
   end
 
-  def self.create_models
+  def create_models
     if File.exist? File.join("app", "models", "user.rb")
-      puts "User model already exists — skipping"
+      log "User model already exists — skipping"
     else
       `rails g model User name:string email:string password:string`
     end
 
     path = File.join("app", "models", "user.rb")
 
-    model_contents = File.read path
+    unless File.exist? path
+      model_contents = File.read path
 
-    injection = <<~END
-      has_secure_password
+      injection = model_contents
 
-      validates :email, presence: true, uniqueness: true
-      validates :name, presence: true
-    END
-
-    unless model_contents.include? "has_secure_password"
-      model_contents.gsub! "class User < ApplicationRecord\n", "class User < ApplicationRecord\n#{injection}"
-      File.write path, model_contents
+      unless model_contents.include? "has_secure_password"
+        model_contents.gsub! "class User < ApplicationRecord\n", "class User < ApplicationRecord\n#{injection}"
+        File.write path, model_contents
+        log "~> Scaffolded User model"
+      end
     end
   end
 
-  def self.create_views
-    views_path = File.join("app", "views")
+  def create_views
+    views_path = File.join "app", "views"
 
-    FileUtils.mkdir File.join(views_path, "users") unless Dir.exist? File.join(views_path, "users")
+    if Dir.exist? File.join(views_path, "users")
+      log "users view directory already exists — skipping"
+    else
+      FileUtils.mkdir File.join(views_path, "users")
+    end
 
-    users_new_content = <<~END
-    <h1>
-      Sign up
-    </h1>
-
-    <% if @user.errors.any? %>
-      <ul>
-        <% @user.errors.full_messages.each do |message| %>
-          <li><%= message %></li>
-        <% end %>
-      </ul>
-    <% end %>
-    
-    <%= form_with model: @user do |form| %>
-      <%= form.label :name %> <br>
-      <%= form.text_field :name, autofocus: true %> <br>
-      
-      <%= form.label :email %> <br>
-      <%= form.email_field :email %> <br>
-    
-      <%= form.label :password %> <br>
-      <%= form.password_field :password %> <br>
-    
-      <br>
-      <%= form.submit "Create Account" %>
-    <% end %>
-    END
+    users_new_content = new_user_contents
 
     if File.exist? File.join(views_path, "users", "new.html.erb")
-      puts "users/new.html.erb already exists — skipping"
+      log "users/new.html.erb already exists — skipping"
     else
       File.write File.join(views_path, "users", "new.html.erb"), users_new_content
+      log "~> Scaffolded users/new.html.erb"
     end
 
-    FileUtils.mkdir File.join(views_path, "sessions")
+    if Dir.exist? File.join(views_path, "sessions")
+      log "sessions view directory already exists — skipping"
+    else
+      FileUtils.mkdir File.join(views_path, "sessions")
+    end
 
-    sessions_new_content = <<~END
-    <h1>
-      Sign in
-    </h1>
-    
-    <%= flash[:alert] %>
-    
-    <%= form_with url: "/sessions" do |form| %>
-      <%= form.label :email %> <br>
-      <%= form.email_field :email, autofocus: true %> <br>
-    
-      <%= form.label :password %> <br>
-      <%= form.password_field :password %> <br>
-    
-      <br>
-      <%= form.submit "Sign in" %>
-    <% end %>
-    END
+    sessions_new_content = new_session_contents
 
     if File.exist? File.join(views_path, "sessions", "new.html.erb")
-      puts "sessions/new.html.erb already exists — skipping"
+      log "sessions/new.html.erb already exists — skipping"
     else
       File.write File.join(views_path, "sessions", "new.html.erb"), sessions_new_content
+      log "~> Scaffolded sessions/new.html.erb"
     end
   end
 
-  def self.add_routes
-    routes = File.join("config", "routes.rb")
-    route_content = File.read routes
+  def add_routes
+    routes = File.join "config", "routes.rb"
 
-    injection = <<~END
-      resources :users, only: %i[new create]
-      resource :session, only: %i[new create destroy]
-    END
+    unless File.exist? routes
+      route_content = File.read routes
 
-    unless route_content.include? "resources :users"
-      route_content.gsub!("Rails.application.routes.draw do", "Rails.application.routes.draw do\n#{injection}")
-      File.write routes, route_content
+      injection = Injections.routes
+
+      unless route_content.include? "resources :users"
+        route_content.gsub!("Rails.application.routes.draw do", "Rails.application.routes.draw do\n#{injection}")
+        File.write routes, route_content
+        log "Scaffolded routes"
+      end
     end
+  end
+
+  # A DRYer way to puts
+  def log(message)
+    puts "~>" + message if @verbose
   end
 end
